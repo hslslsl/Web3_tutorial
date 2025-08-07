@@ -1,7 +1,9 @@
 node_modules
 .env
-AggregatorV3Interface.sol
 .env.enc
+# AggregatorV3Interface.sol
+# AggregatorV2V3Interface.sol
+# AggregatorInterface.sol
 
 # Hardhat files
 /cache

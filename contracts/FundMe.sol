@@ -11,7 +11,7 @@ import {AggregatorV3Interface} from "./AggregatorV3Interface.sol";
 contract FundMe{
 
     //设置价格喂价器，用于获取ETH/USD价格
-    AggregatorV3Interface internal dataFeed;
+    AggregatorV3Interface public dataFeed;
 
     //投资人地址 => 投资金额
     mapping(address => uint256) public fundersToAmount;
@@ -35,11 +35,24 @@ contract FundMe{
 
     //合约状态，是否执行了getFund
     bool public getFundSuccess = false;
+
+    // 添加一个新状态：是否已领取代币
+    mapping(address => bool) public hasClaimedTokens;
+
+    event FundWithdrawByOwner(uint256);
+
+    event RefundByFunder(address, uint256);
+
+    //将存储投资者的数组替换为事件。
+    // 在链上存储一个动态数组（尤其是地址）是非常昂贵的，特别是第一次添加元素时。
+    // 通过发出一个事件，我们可以将记录投资者的任务转移到链下，链下应用（如前端页面）可以监听这些事件来构建完整的投资者列表。
+    // 这大大降低了新投资者首次参与的 Gas 费用。
+    event FunderAdded(address indexed funder, uint256 amount);
     
     //构造函数,只有在合约部署的时候执行一次
-    constructor(uint256 _lockTime){
+    constructor(uint256 _lockTime, address dataFeedAddr){
         //sepolia testnet
-        dataFeed = AggregatorV3Interface(0x694AA1769357215DE4FAC081bf1f309aDC325306);
+        dataFeed = AggregatorV3Interface(dataFeedAddr);
         //给owner赋值
         owner = msg.sender;
         deploymentTimestamp = block.timestamp;
@@ -54,7 +67,18 @@ contract FundMe{
         //require(条件表达式, "错误提示信息");
         require(convertETHToUSD(msg.value)>=MINIMUM_VALUE,"Send more ETH");
         require(block.timestamp < deploymentTimestamp + lockTime,"window is closed");
-        fundersToAmount[msg.sender] += msg.value;
+
+        uint256 existingAmount = fundersToAmount[msg.sender];
+        bool isNewFunder = existingAmount == 0;
+        
+        // 当一个新投资者加入时，发出 FunderAdded 事件，而不是将其推入数组。
+        // emit 操作比 storage 的写操作（SSTORE）便宜得多。
+        if (isNewFunder) {
+            emit FunderAdded(msg.sender, msg.value);
+        }
+        
+        // 单次存储写入 (这部分逻辑保持不变，因为它对合约至关重要)
+        fundersToAmount[msg.sender] = existingAmount + msg.value;
     }
 
     function getChainlinkDataFeedLatestAnswer() public view returns (int) {
@@ -101,24 +125,32 @@ contract FundMe{
 
         //call：transfer ETH with data   return value of function and bool
         //（转账过程中还需要调用函数或者需要带有数据，也可以处理纯转账）理论上所有情况都可以使用call，官方也推荐
-        bool success;
-        (success , ) = payable(msg.sender).call{value: address(this).balance}("");
-        require(success,"Transfer tx failed");
-        fundersToAmount[msg.sender] = 0;
-        getFundSuccess = true; //flag
+        uint256 balance = address(this).balance;
+        (bool success, ) = payable(msg.sender).call{value: balance}("");
+        require(success, "Transfer tx failed");
+        
+        getFundSuccess = true;
+        emit FundWithdrawByOwner(balance);
     }
 
     function refund() external windowClosed{
         require(convertETHToUSD(address(this).balance) < TARGET,"Target is reached");
-        require(fundersToAmount[msg.sender] != 0,"There is no found for you!");
-        bool success;
-        (success , ) = payable(msg.sender).call{value: fundersToAmount[msg.sender]}("");
-        require(success,"Transfer tx failed");
+        require(fundersToAmount[msg.sender] != 0,"There is no found for you");
+        
+        // 遵循 "检查-生效-交互" 模式，先更新状态再转账，防止重入攻击
+        uint256 amountToRefund = fundersToAmount[msg.sender];
         fundersToAmount[msg.sender] = 0;
+        bool success;
+        
+        (success, ) = payable(msg.sender).call{value: amountToRefund}("");
+        require(success,"Transfer tx failed");
+        // 如果转账失败，需要将金额返还给用户，但 call 的失败会 revert 整个交易，所以状态不会被错误更新。
+        fundersToAmount[msg.sender] = 0;
+        emit RefundByFunder(msg.sender, amountToRefund);
     }
 
     function setFunderToAmount(address funder, uint256 amountToUpdate) external {
-        //msg.sender 的核心规则就是：谁调用函数，它就是谁的地址——可能是用户的钱包地址，也可能是其他合约的地址
+        //msg.sender 的核心规则就是：谁调用函数，它就是谁的地址----可能是用户的钱包地址，也可能是其他合约的地址
         //这里的msg.sender的地址是FundTokenERC20的地址，然后FundTokenERC20又被信任了，在下面的setERC20Addr里
         //所以msg.sender == erc20Addr
         //只有被信任的合约才能调用此方法
@@ -131,8 +163,12 @@ contract FundMe{
         erc20Addr = _erc20Addr;
     }
 
+    // 添加代币领取记录
+    function markAsClaimed(address investor) external {
+        require(msg.sender == erc20Addr, "Only token contract can call this");
+        hasClaimedTokens[investor] = true;
+    }
 
-    
     modifier windowClosed() {
         require(block.timestamp >= deploymentTimestamp + lockTime,"window is not closed");
         //下划线的意思是：如果下划线是在require下面的，就说明会先执行require的判断，然后再执行函数里的其他操作，在上面的话反之
